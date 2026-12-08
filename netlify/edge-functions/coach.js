@@ -4,6 +4,14 @@ const json = (obj, status = 200) =>
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export default async (req) => {
+  try {
+    return await handle(req);
+  } catch (e) {
+    return json({ error: "Falha na função do coach: " + String((e && e.message) || e).slice(0, 300) }, 500);
+  }
+};
+
+async function handle(req) {
   if (req.method !== "POST") return json({ error: "Usa POST." }, 405);
 
   const key = Netlify.env.get("GEMINI_API_KEY");
@@ -59,6 +67,6 @@ export default async (req) => {
     : s === 400 || s === 403 ? "O Gemini recusou o pedido (chave ou modelo)."
     : `Erro do Gemini (${s}).`;
   return json({ error: msg, detail }, s === 429 ? 429 : 502);
-};
+}
 
 export const config = { path: "/api/coach" };
