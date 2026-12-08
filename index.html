@@ -129,7 +129,27 @@ async function del(coll,id){delete S[coll][id];if(db&&uid){try{await db.collecti
 function loadLocal(){S.local=true;try{const L=JSON.parse(localStorage.getItem('treino')||'{}');const r=L.root||{};if(r.goals)S.goals=r.goals.items;if(r.months)S.months=r.months.months;if(r.settings)S.settings=r.settings;if(r.chat)S.chat=r.chat.msgs;S.plans=L.plans||{};S.workouts=L.workouts||{}}catch(e){}S.loaded=true;render()}
 let HAS_CLAUDE=false;
 async function waitClaude(){for(let i=0;i<20;i++){if(window.claude&&typeof window.claude.use==='function')return true;await new Promise(r=>setTimeout(r,100))}return false}
-function loadSample(){if(!HAS_CLAUDE){S.sState='fora';render();return}S.sState='a ligar';render();claude.use('sample').then(async x=>{sample=x;if(x){try{canImg=!!(await x.limits()).images}catch(e){canImg=true}}S.sState=x?'ok':'indisponível';render()},()=>{S.sState='indisponível';render()})}
+function getPin(){try{return localStorage.getItem('coachPin')||''}catch(e){return ''}}
+function parseJSONText(t){t=String(t||'').trim().replace(/^```(?:json)?\s*/i,'').replace(/```\s*$/,'');try{return JSON.parse(t)}catch(e){}const a=t.indexOf('{'),b=t.lastIndexOf('}');if(a>=0&&b>a)return JSON.parse(t.slice(a,b+1));throw new Error('Resposta da IA sem JSON válido')}
+async function shrinkImg(file){const url=URL.createObjectURL(file);try{const img=await new Promise((ok,ko)=>{const i=new Image();i.onload=()=>ok(i);i.onerror=ko;i.src=url});const M=2000,sc=Math.min(1,M/Math.max(img.naturalWidth,img.naturalHeight));const c=document.createElement('canvas');c.width=Math.round(img.naturalWidth*sc);c.height=Math.round(img.naturalHeight*sc);const g=c.getContext('2d');g.fillStyle='#fff';g.fillRect(0,0,c.width,c.height);g.drawImage(img,0,0,c.width,c.height);return{mime:'image/jpeg',data:c.toDataURL('image/jpeg',0.82).split(',')[1]}}finally{URL.revokeObjectURL(url)}}
+function makeGemini(){
+  const call=async(prompt,{images=[],json=false,signal,onText}={})=>{
+    const imgs=[];for(const f of images.slice(0,5))imgs.push(await shrinkImg(f));
+    const res=await fetch('/api/coach',{method:'POST',headers:{'content-type':'application/json','x-app-pin':getPin()},body:JSON.stringify({prompt,images:imgs,json}),signal});
+    if(!res.ok){let e={};try{e=await res.json()}catch(x){}const er=new Error(res.status===401?'PIN do coach errado ou em falta (roda de opções › Coach).':res.status===404?'A função do coach não está instalada no Netlify.':(e.error||('Erro '+res.status))+(e.detail?' — '+String(e.detail).slice(0,240):''));er.code=res.status===429?'rate_limited':'http';throw er}
+    const rd=res.body.getReader(),dec=new TextDecoder();let buf='',full='';
+    for(;;){const{value,done}=await rd.read();if(done)break;buf+=dec.decode(value,{stream:true});let i;while((i=buf.indexOf('\n'))>=0){const ln=buf.slice(0,i).trim();buf=buf.slice(i+1);if(!ln.startsWith('data:'))continue;try{const j=JSON.parse(ln.slice(5));const ps=(j.candidates&&j.candidates[0]&&j.candidates[0].content&&j.candidates[0].content.parts)||[];for(const p of ps)if(p.text&&!p.thought)full+=p.text;if(onText&&!json)onText({text:full,delta:''})}catch(x){}}}
+    return full};
+  const fn=async(prompt,opts={})=>{
+    if(opts.tools&&opts.tools.length){const t=opts.tools[0];const txt=await call(prompt+`\n\nResponde APENAS com JSON: {"resposta":"o texto para o atleta","propostas":[]}. Em "propostas" põe um objeto por cada treino a propor (só se ele pediu um treino ou uma mudança de dia), com os campos ${JSON.stringify(t.inputSchema.properties)}; usa [] se não houver.`,{json:true,signal:opts.signal});
+      let j;try{j=parseJSONText(txt)}catch(e){opts.onText&&opts.onText({text:txt});return{text:txt,truncated:false}}
+      for(const p of (j.propostas||[])){try{t.execute(p)}catch(e){}}const r=j.resposta||'';opts.onText&&opts.onText({text:r});return{text:r,truncated:false}}
+    const text=await call(prompt,opts);return{text,truncated:false}};
+  fn.json=async(prompt,opts={})=>parseJSONText(await call(prompt+'\n\nResponde apenas com JSON válido, sem texto à volta.',{...opts,json:true}));
+  fn.limits=async()=>({images:true});
+  return fn;
+}
+function loadSample(){if(!HAS_CLAUDE){sample=makeGemini();canImg=true;S.sState='gemini';render();return}S.sState='a ligar';render();claude.use('sample').then(async x=>{sample=x;if(x){try{canImg=!!(await x.limits()).images}catch(e){canImg=true}}S.sState=x?'ok':'indisponível';render()},()=>{S.sState='indisponível';render()})}
 async function init(){
   render();HAS_CLAUDE=await waitClaude();loadSample();if(!HAS_CLAUDE){loadLocal();return}claude.use('downloads').then(x=>{downloads=x;if(S.opts)renderOpts()},()=>{});
   const timer=setTimeout(()=>{if(!S.loaded)loadLocal()},10000);
@@ -338,7 +358,8 @@ const gpace=e=>{const t=(Number(e.h)||0)*60+(Number(e.m)||0);return e.distance>0
 /* ---------- coach ---------- */
 function vCoach(){
   let h=`<h1>Coach</h1><div class="sub">Envia os prints do Apple Watch: eu leio os dados, atualizo os Treinos e analiso.</div>`;
-  if(S.sState==='fora')h+=`<div class="banner" style="margin-top:10px">Fora do Claude o coach com IA não está disponível. Podes registar treinos à mão e planear a semana em Treinos › Escrever o plano da semana.</div>`;
+  if(S.sState==='gemini')h+=`<div class="note" style="margin-top:6px">Coach a funcionar com o Gemini (Google). Até 5 prints por envio.</div>`;
+  else if(S.sState==='fora')h+=`<div class="banner" style="margin-top:10px">Fora do Claude o coach com IA não está disponível. Podes registar treinos à mão e planear a semana em Treinos › Escrever o plano da semana.</div>`;
   else if(S.sState==='a ligar')h+=`<div class="banner" style="margin-top:10px">A ligar ao Claude… Podes ir juntando os prints.</div>`;
   else if(!sample)h+=`<div class="banner" style="margin-top:10px">O Claude não ficou disponível nesta vista. <button class="btn s o" data-act="retrys">Tentar de novo</button></div>`;
   h+=`<div class="row" style="justify-content:flex-start;margin-top:10px"><button class="btn s o" data-act="manual">Registar à mão</button><button class="btn s o" data-act="review">Rever a semana</button><button class="btn s o" data-act="askplan">Gerar plano da próxima semana</button><button class="btn s o" data-act="quick" data-q="Como está a correr esta semana face ao plano?">Como vai a semana?</button></div>`;
@@ -456,6 +477,7 @@ function renderOpts(){
   const el=$('#sheet');el.hidden=!S.opts;if(!S.opts){el.innerHTML='';return}
   const t=curTheme(),nW=Object.keys(S.workouts).length,nP=Object.keys(S.plans).length,lb=S.settings.lastBackup;
   el.innerHTML=`<div role="dialog" aria-modal="true" aria-label="Opções"><div class="row"><h2 style="font-size:22px">Opções</h2><button class="btn o s" data-act="closeopts">Fechar</button></div>
+  ${HAS_CLAUDE?'':`<div class="card"><h2>Coach (Gemini)</h2><label class="f" style="margin-top:10px">PIN do coach<input id="pfpin" type="password" autocomplete="off" value="${esc(getPin())}" placeholder="o mesmo que puseste no Netlify (APP_PIN)"></label><button class="btn o" style="width:100%;margin-top:10px" data-act="savepin">Guardar PIN</button><div class="note">Protege a tua chave do Gemini: sem o PIN certo, ninguém usa o coach pelo teu site.</div></div>`}
   <div class="card"><h2>Perfil</h2><div class="g2" style="margin-top:10px"><label class="f">Nome<input id="pfname" value="${esc(S.settings.name||'Renato')}" autocomplete="given-name"></label><label class="f">Peso (kg)<input id="pfweight" type="number" step="0.1" inputmode="decimal" value="${esc(S.settings.weight||'')}"></label></div><button class="btn o" style="width:100%;margin-top:10px" data-act="saveprofile">Guardar perfil</button><div class="note">O nome aparece na saudação e o coach usa-o; o peso serve para a potência por kg.</div></div>
   <div class="card"><h2>Tema</h2><div class="seg" style="margin-top:10px">${[['light','Claro'],['dark','Escuro'],['auto','Automático']].map(([k,n])=>`<button data-act="theme" data-t="${k}" aria-pressed="${t===k}">${n}</button>`).join('')}</div><div class="note">Automático segue o tema do telemóvel / da app Claude.</div></div>
   <div class="card"><h2>Cópia de segurança</h2><div class="sm mut" style="margin-top:4px">${nW} treinos · ${nP} planos · ${S.goals.length} objetivos${lb?' · última cópia '+esc(lb):' · ainda sem cópia'}</div>
@@ -492,6 +514,7 @@ document.addEventListener('click',async ev=>{
   if(a==='opts'){S.opts=true;S.clearAsk=false;renderOpts();return}
   if(a==='closeopts'){S.opts=false;S.restore=null;renderOpts();return}
   if(a==='theme'){applyTheme(b.dataset.t);await put('root','settings',{...S.settings,theme:b.dataset.t});renderOpts();return}
+  if(a==='savepin'){try{localStorage.setItem('coachPin',($('#pfpin').value||'').trim())}catch(e){}b.textContent='PIN guardado ✓';return}
   if(a==='saveprofile'){const n=($('#pfname').value||'').trim(),w=Number($('#pfweight').value)||S.settings.weight||75;await put('root','settings',{...S.settings,name:n||'Renato',weight:w});renderOpts();bkMsg('');const bt=$('[data-act=saveprofile]');if(bt)bt.textContent='Perfil guardado ✓';return}
   if(a==='backup'){b.disabled=true;await doBackup();b.disabled=false;return}
   if(a==='restorecancel'){S.restore=null;renderOpts();return}
