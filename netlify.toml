@@ -5,3 +5,4 @@
 [[edge_functions]]
   function = "coach"
   path = "/api/coach"
+
